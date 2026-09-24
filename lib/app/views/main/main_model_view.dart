@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
 
-class MainModelView extends ChangeNotifier {  
+class MainModelView extends ChangeNotifier {
+  
 }

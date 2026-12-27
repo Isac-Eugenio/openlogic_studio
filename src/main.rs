@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use eframe::egui;
 use egui::MenuBar;
 use logic_core::model::{Element, LadderElementKind, Operand, Program, Rung, Tag, Value};
@@ -6,6 +8,7 @@ use openlogic_studio::symbols;
 
 struct StudioApp {
     repo: openlogic_studio::CoreRepository,
+    comments: BTreeMap<usize, String>,
     show_items: bool,
     show_properties: bool,
     show_project: bool,
@@ -21,6 +24,7 @@ impl StudioApp {
             tags: vec![
                 Tag::new(1, "name", Value::Bool(false)),
                 Tag::new(2, "Bomba", Value::Bool(false)),
+                Tag::new(3, "variavel", Value::Bool(false)),
             ],
             rungs: vec![
                 Rung {
@@ -94,6 +98,7 @@ impl StudioApp {
 
         Self {
             repo,
+            comments: BTreeMap::new(),
             show_items: true,
             show_properties: true,
             show_project: true,
@@ -244,19 +249,77 @@ impl eframe::App for StudioApp {
                     if program.rungs.is_empty() {
                         ui.label("Nenhum rung. Adicione elementos para começar.");
                     }
-                    for rung in &program.rungs {
+                    for (index, rung) in program.rungs.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(format!("{:>2}", rung.id));
                             let width = symbols::rung_width(rung, SCALE);
-                            let height = symbols::rung_height(SCALE);
+                            let height = symbols::annotated_rung_height(SCALE);
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(width, height),
                                 egui::Sense::hover(),
                             );
-                            symbols::paint_rung(ui, rung, rect.min, SCALE, color);
+
+                            // Comentário do rung: texto livre, independente do símbolo.
+                            let mut comment = self
+                                .comments
+                                .get(&index)
+                                .cloned()
+                                .unwrap_or_default();
+                            let comment_rect = egui::Rect::from_min_size(
+                                rect.min,
+                                egui::vec2(width, symbols::COMMENT_BAND - 2.0),
+                            );
+                            let response = ui.put(
+                                comment_rect,
+                                egui::TextEdit::singleline(&mut comment)
+                                    .hint_text("comentário do rung"),
+                            );
+                            if response.changed() {
+                                self.comments.insert(index, comment);
+                            }
+
+                            // Símbolos + nome/endereço da tag, na mesma coluna.
+                            symbols::paint_annotated_rung(
+                                ui,
+                                rung,
+                                rect.min,
+                                SCALE,
+                                color,
+                                |el| match el.operand {
+                                    Some(Operand::Tag(id)) => {
+                                        let name = program
+                                            .tag(id)
+                                            .map(|tag| tag.name.as_str())
+                                            .unwrap_or("?");
+                                        (name.to_owned(), format!("#{id}"))
+                                    }
+                                    Some(Operand::Literal(value)) => {
+                                        ("literal".to_owned(), format!("{value:?}"))
+                                    }
+                                    None => ("—".to_owned(), String::new()),
+                                },
+                            );
                         });
-                        ui.add_space(12.0);
+                        ui.add_space(16.0);
                     }
+
+                    // Placeholder da próxima rung (`|-*`), base para a rung como objeto.
+                    ui.horizontal(|ui| {
+                        ui.label(" +");
+                        let width = symbols::new_rung_width(SCALE);
+                        let height = symbols::annotated_rung_height(SCALE);
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(width, height),
+                            egui::Sense::hover(),
+                        );
+                        let symbol_y = rect.min.y + symbols::COMMENT_BAND;
+                        symbols::paint_new_rung(
+                            ui,
+                            egui::pos2(rect.min.x, symbol_y),
+                            SCALE,
+                            ui.visuals().weak_text_color(),
+                        );
+                    });
                 });
         });
     }

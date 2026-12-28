@@ -29,10 +29,12 @@ impl<'a> LeftPanelUi<'a> {
                                 ui.label("main (programa)");
                                 ui.collapsing("Tags", |ui| {
                                     for tag in &tags {
-                                        ui.label(format!(
+                                        if ui.label(format!(
                                             "{}: {} ({:?})",
                                             tag.id, tag.name, tag.data_type
-                                        ));
+                                        )).clicked() {
+                                            println!("{:?}", self.studio_app.get_rungs());
+                                        }
                                     }
                                 });
                             });

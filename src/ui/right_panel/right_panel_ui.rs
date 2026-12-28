@@ -1,6 +1,20 @@
 use egui::{InnerResponse, Ui};
+use logic_core::model::LadderElementKind;
 
-use crate::ui::app::app::StudioApp;
+use crate::{
+    ui::app::app::StudioApp,
+    widgets::rung::rung::DragPayload,
+};
+
+const PALETTE_ITEMS: [(&str, LadderElementKind); 7] = [
+    ("• Contato NA", LadderElementKind::NormalOpen),
+    ("• Contato NF", LadderElementKind::NormalClosed),
+    ("• Equal", LadderElementKind::Equal),
+    ("• NotEqual", LadderElementKind::NotEqual),
+    ("• Bobina", LadderElementKind::Coil),
+    ("• Set", LadderElementKind::SetBool),
+    ("• Reset", LadderElementKind::ResetBool),
+];
 
 pub struct RightPanelUi<'a> {
     studio_app: &'a mut StudioApp,
@@ -14,7 +28,7 @@ impl<'a> RightPanelUi<'a> {
     pub fn ui(&mut self, ui: &mut Ui) -> InnerResponse<()> {
         let target_chip = self.studio_app.get_target().chip;
         let tags_count = self.studio_app.get_tags().len();
-        let rungs_count = self.studio_app.get_rungs().len();
+        let rungs_count = self.studio_app.rungs_len();
 
         egui::Panel::right("left_panel")
             .resizable(true)
@@ -41,14 +55,21 @@ impl<'a> RightPanelUi<'a> {
                         .id_salt("items_scroll")
                         .max_height(items_h)
                         .show(ui, |ui| {
-                            ui.label("• Contato NA");
-                            ui.label("• Contato NF");
-                            ui.label("• Bobina");
-                            ui.label("• Set");
-                            ui.label("• Reset");
-                            ui.label("• Equal");
-                            ui.label("• NotEqual");
+                            ui.label("Arraste para os slots do rung:");
+                            for (label, kind) in PALETTE_ITEMS {
+                                let response =
+                                    ui.add(egui::Label::new(label).sense(egui::Sense::drag()));
+                                response.dnd_set_drag_payload(DragPayload::Palette { kind });
+                                response.on_hover_text(
+                                    "Solte em qualquer posição do rung (condições antes das coils)",
+                                );
+                            }
                         });
+
+                    ui.separator();
+                    if ui.button("+ New Rung").clicked() {
+                        let _ = self.studio_app.add_new_rung();
+                    }
 
                     // splitter
                     let (rect, response) = ui.allocate_exact_size(

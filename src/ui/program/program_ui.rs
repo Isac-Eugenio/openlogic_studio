@@ -1,7 +1,7 @@
 use egui::{InnerResponse, Ui};
 use logic_core::model::Operand;
 
-use crate::{models::symbols, ui::app::app::StudioApp};
+use crate::{widgets::symbol::symbol, ui::app::app::StudioApp};
 
 pub struct ProgramUi<'a> {
     studio_app: &'a mut StudioApp,
@@ -31,8 +31,8 @@ impl<'a> ProgramUi<'a> {
                     for (index, rung) in rungs.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(format!("{:>2}", rung.id));
-                            let width = symbols::rung_width(rung, SCALE);
-                            let height = symbols::annotated_rung_height(SCALE);
+                            let width = symbol::rung_width(rung, SCALE);
+                            let height = symbol::annotated_rung_height(SCALE);
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(width, height),
                                 egui::Sense::hover(),
@@ -46,7 +46,7 @@ impl<'a> ProgramUi<'a> {
                                 .unwrap_or_default();
                             let comment_rect = egui::Rect::from_min_size(
                                 rect.min,
-                                egui::vec2(width, symbols::COMMENT_BAND - 2.0),
+                                egui::vec2(width, symbol::COMMENT_BAND - 2.0),
                             );
                             let response = ui.put(
                                 comment_rect,
@@ -58,7 +58,7 @@ impl<'a> ProgramUi<'a> {
                             }
 
                             // Símbolos + nome/endereço da tag, na mesma coluna.
-                            symbols::paint_annotated_rung(ui, rung, rect.min, SCALE, color, |el| {
+                            symbol::paint_annotated_rung(ui, rung, rect.min, SCALE, color, |el| {
                                 match el.operand {
                                     Some(Operand::Tag(id)) => {
                                         let name = tags
@@ -81,12 +81,12 @@ impl<'a> ProgramUi<'a> {
                     // Placeholder da próxima rung (`|-*`), base para a rung como objeto.
                     ui.horizontal(|ui| {
                         ui.label(" +");
-                        let width = symbols::new_rung_width(SCALE);
-                        let height = symbols::annotated_rung_height(SCALE);
+                        let width = symbol::new_rung_width(SCALE);
+                        let height = symbol::annotated_rung_height(SCALE);
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-                        let symbol_y = rect.min.y + symbols::COMMENT_BAND;
-                        symbols::paint_new_rung(
+                        let symbol_y = rect.min.y + symbol::COMMENT_BAND;
+                        symbol::paint_new_rung(
                             ui,
                             egui::pos2(rect.min.x, symbol_y),
                             SCALE,

@@ -37,7 +37,6 @@ pub use crate::assets::symbols::start_rung_symbol::START_RUNG;
 pub use crate::assets::symbols::wire_symbol::WIRE;
 pub use crate::constants::constants::*;
 
-
 pub const ALL: [&Symbol; 11] = [
     &WIRE,
     &NORMAL_OPEN,
@@ -82,7 +81,10 @@ impl fmt::Display for SymbolError {
 pub fn validate(symbol: &Symbol) -> Result<(), SymbolError> {
     for (row, line) in symbol.iter().enumerate() {
         if line.len() != SIZE {
-            return Err(SymbolError::WrongRowLength { row, len: line.len() });
+            return Err(SymbolError::WrongRowLength {
+                row,
+                len: line.len(),
+            });
         }
         for (col, byte) in line.bytes().enumerate() {
             if byte != b'.' && byte != b'#' {
@@ -93,10 +95,16 @@ pub fn validate(symbol: &Symbol) -> Result<(), SymbolError> {
     for &row in &RAIL_ROWS {
         let line = symbol[row].as_bytes();
         if line[..MIN_STUB].iter().any(|&b| b != b'#') {
-            return Err(SymbolError::RailGap { row, side: "esquerda" });
+            return Err(SymbolError::RailGap {
+                row,
+                side: "esquerda",
+            });
         }
         if line[SIZE - MIN_STUB..].iter().any(|&b| b != b'#') {
-            return Err(SymbolError::RailGap { row, side: "direita" });
+            return Err(SymbolError::RailGap {
+                row,
+                side: "direita",
+            });
         }
     }
     Ok(())
@@ -142,7 +150,19 @@ macro_rules! assert_aligned {
     };
 }
 
-assert_aligned!(WIRE, NORMAL_OPEN, NORMAL_CLOSED, COIL, SET_COIL, RESET_COIL, EQUAL, NOT_EQUAL, START_RUNG, END_RUNG, NEW_RUNG);
+assert_aligned!(
+    WIRE,
+    NORMAL_OPEN,
+    NORMAL_CLOSED,
+    COIL,
+    SET_COIL,
+    RESET_COIL,
+    EQUAL,
+    NOT_EQUAL,
+    START_RUNG,
+    END_RUNG,
+    NEW_RUNG
+);
 
 pub fn symbol_for(kind: LadderElementKind) -> &'static Symbol {
     match kind {
@@ -179,7 +199,10 @@ pub fn paint_cell(ui: &Ui, symbol: &Symbol, origin: Pos2, scale: f32, color: Col
             painter.rect_filled(
                 Rect::from_min_max(
                     pos2(origin.x + start as f32 * scale, origin.y + y as f32 * scale),
-                    pos2(origin.x + x as f32 * scale, origin.y + (y + 1) as f32 * scale),
+                    pos2(
+                        origin.x + x as f32 * scale,
+                        origin.y + (y + 1) as f32 * scale,
+                    ),
                 ),
                 0.0,
                 color,
@@ -212,7 +235,10 @@ pub fn paint_rung(ui: &Ui, rung: &Rung, origin: Pos2, scale: f32, color: Color32
         paint_cell(
             ui,
             symbol,
-            pos2(origin.x + (col as f32 + ELEMENT_OFFSET as f32) * cell, origin.y),
+            pos2(
+                origin.x + (col as f32 + ELEMENT_OFFSET as f32) * cell,
+                origin.y,
+            ),
             scale,
             color,
         );
@@ -220,7 +246,10 @@ pub fn paint_rung(ui: &Ui, rung: &Rung, origin: Pos2, scale: f32, color: Color32
     paint_cell(
         ui,
         &END_RUNG,
-        pos2(origin.x + (last_col as f32 + ELEMENT_OFFSET as f32 + 1.0) * cell, origin.y),
+        pos2(
+            origin.x + (last_col as f32 + ELEMENT_OFFSET as f32 + 1.0) * cell,
+            origin.y,
+        ),
         scale,
         color,
     );
@@ -263,11 +292,8 @@ pub fn rung_height(scale: f32) -> f32 {
     cell_size(scale)
 }
 
-/// Faixa acima do desenho para o comentário do rung e faixa abaixo para
-/// nome/endereço da tag.
-pub const COMMENT_BAND: f32 = 20.0;
-pub const LABEL_BAND: f32 = 34.0;
-
+/// Faixa acima do desenho para o comentário do rung, comentário do item e
+/// IN1 (em comparações); faixa abaixo para nome/endereço da tag.
 pub fn annotated_rung_height(scale: f32) -> f32 {
     COMMENT_BAND + rung_height(scale) + LABEL_BAND
 }
@@ -332,7 +358,10 @@ mod tests {
         broken[11] = "....##............##....";
         assert_eq!(
             validate(&broken),
-            Err(SymbolError::RailGap { row: 11, side: "esquerda" })
+            Err(SymbolError::RailGap {
+                row: 11,
+                side: "esquerda"
+            })
         );
         let mut short = *ALL[0];
         short[3] = "###";

@@ -15,7 +15,7 @@ impl<'a> LeftPanelUi<'a> {
      pub fn ui(&mut self, ui: &mut Ui) -> InnerResponse<()> {
         let tags: std::vec::Vec<_> = self.studio_app.get_tags().to_vec();
 
-        egui::Panel::left("right_panel")
+        egui::Panel::left("left_panel")
             .resizable(true)
             .default_size(220.0)
             .min_size(160.0)

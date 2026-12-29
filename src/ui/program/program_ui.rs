@@ -2,7 +2,7 @@ use egui::Ui;
 
 use crate::{
     ui::app::app::StudioApp,
-    widgets::rung::rung_ui,
+    widgets::rung::{rung::Selection, rung_ui},
 };
 
 const SCALE: f32 = 2.5;
@@ -18,6 +18,7 @@ impl<'a> ProgramUi<'a> {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         let mut pending_drop: Option<(usize, rung_ui::RungUiAction)> = None;
+        let mut pending_empty_insert = false;
 
         egui::CentralPanel::default().show(ui, |ui| {
             StudioApp::pane_title_bar(ui, "Programa", self.studio_app.get_show_program_mut());
@@ -28,7 +29,7 @@ impl<'a> ProgramUi<'a> {
                     let (tags, rungs, comments) = self.studio_app.ui_parts_mut();
 
                     if rungs.is_empty() {
-                        ui.label("Nenhum rung. Adicione elementos para começar.");
+                        pending_empty_insert = rung_ui::empty_program_ui(ui).is_some();
                     }
 
                     for (index, widget) in rungs.iter_mut().enumerate() {
@@ -43,7 +44,11 @@ impl<'a> ProgramUi<'a> {
                             selection,
                         )
                         .inner;
-                        if action.drop.is_some() || action.select.is_some() {
+                        if action.drop.is_some()
+                            || action.select.is_some()
+                            || action.insert_rung.is_some()
+                            || action.move_rung.is_some()
+                        {
                             pending_drop = Some((index, action));
                         }
                         ui.add_space(16.0);
@@ -60,7 +65,22 @@ impl<'a> ProgramUi<'a> {
                 self.studio_app.set_selection(selection);
             }
             if let Some((slot, payload)) = action.drop {
-                self.studio_app.apply_drop(index, slot, payload);
+                let placed = self.studio_app.apply_drop(index, slot, payload);
+                if let Some((rung, slot)) = placed {
+                    self.studio_app.set_selection(Selection::Element { rung, slot });
+                }
+            }
+            if let Some(at) = action.insert_rung {
+                if self.studio_app.insert_new_rung(at).is_ok() {
+                    self.studio_app.set_selection(Selection::Rung(at));
+                }
+            }
+            if let Some((from, to)) = action.move_rung {
+                self.studio_app.move_rung(from, to);
+            }
+        } else if pending_empty_insert {
+            if self.studio_app.insert_new_rung(0).is_ok() {
+                self.studio_app.set_selection(Selection::Rung(0));
             }
         }
     }

@@ -2,7 +2,7 @@ pub const SIZE: usize = 24;
 pub const RAIL_ROWS: [usize; 1] = [11];
 pub const MIN_STUB: usize = 4;
 pub const ELEMENT_OFFSET: u16 = 1;
-pub const COMMENT_BAND: f32 = 20.0;
+pub const COMMENT_BAND: f32 = 86.0;
 pub const LABEL_BAND: f32 = 34.0;
 
 pub type Symbol = [&'static str; SIZE];
@@ -14,6 +14,6 @@ impl Constants {
     pub const RAIL_ROWS: [usize; 1] = RAIL_ROWS;
     pub const MIN_STUB: usize = MIN_STUB;
     pub const ELEMENT_OFFSET: u16 = 1;
-        pub const COMMENT_BAND: f32 = 20.0;
+    pub const COMMENT_BAND: f32 = 86.0;
     pub const LABEL_BAND: f32 = 34.0;
 }

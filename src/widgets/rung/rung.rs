@@ -18,10 +18,11 @@
 //! Assim sempre há um slot livre **antes e depois** de cada bloco, permitindo
 //! inserir uma condição ou uma coil antes ou depois de qualquer outra, com
 //! exatamente uma `WIRE` (estética, sem `Element`) entre cada par de objetos.
-//! Soltar um item da paleta sobre um bloco **sobrescreve** esse bloco.
+//! Soltar um item da paleta sobre um bloco **troca o tipo** do bloco,
+//! preservando operandos/comentário compatíveis.
 //! O dado final continua sendo um `logic_core::model::Rung`.
 
-use logic_core::model::{Element, LadderElementKind, Operand, Rung, RungId};
+use logic_core::model::{DataType, Element, LadderElementKind, Operand, Rung, RungId, Tag};
 
 /// Limite de blocos por zona (condições ou coils).
 pub const MAX_BLOCKS_PER_ZONE: usize = 32;
@@ -84,6 +85,11 @@ pub enum Selection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragPayload {
     Palette { kind: LadderElementKind },
+    /// Arraste de "New Rung" na paleta: soltar nas extremidades (ou no centro
+    /// quando não há rungs) insere uma rung nova.
+    NewRung,
+    /// Arraste de uma rung inteira pela numeração/START_RUNG para reordenar.
+    Rung { from: usize },
     Block {
         rung: RungId,
         from: SlotRef,
@@ -96,6 +102,7 @@ pub enum RungError {
     ForeignRung,
     OutOfRange,
     BlockLimit,
+    NotABlock,
 }
 
 impl core::fmt::Display for RungError {
@@ -104,23 +111,31 @@ impl core::fmt::Display for RungError {
             Self::ForeignRung => write!(f, "bloco pertence a outro rung"),
             Self::OutOfRange => write!(f, "posição fora do rung"),
             Self::BlockLimit => write!(f, "limite de blocos atingido"),
+            Self::NotABlock => write!(f, "carga não é um bloco de rung"),
         }
     }
 }
 
-/// Operando/rhs padrão usados quando um item da paleta é solto.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DropDefaults {
-    pub operand: Option<Operand>,
-    pub rhs: Option<Operand>,
+/// Bloco visual: o `Element` de domínio + comentário do usuário (UI-only).
+#[derive(Debug, Clone, PartialEq)]
+struct Block {
+    element: Element,
+    comment: String,
+}
+
+fn operand_data_type(operand: Operand, tags: &[Tag]) -> Option<DataType> {
+    match operand {
+        Operand::Tag(id) => tags.iter().find(|tag| tag.id == id).map(|tag| tag.data_type),
+        Operand::Literal(value) => Some(value.data_type()),
+    }
 }
 
 /// Estado editável de um rung: zonas de blocos + o `Rung` de domínio sincronizado.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RungWidget {
     rung: Rung,
-    conditions: Vec<Element>,
-    coils: Vec<Element>,
+    conditions: Vec<Block>,
+    coils: Vec<Block>,
 }
 
 impl RungWidget {
@@ -139,20 +154,28 @@ impl RungWidget {
 
     /// Constrói a partir de um `Rung` existente, separando condições e coils.
     pub fn from_rung(rung: Rung) -> Self {
-        let mut conditions: Vec<Element> = rung
+        let mut conditions: Vec<Block> = rung
             .elements
             .iter()
             .copied()
             .filter(|el| Zone::from_kind(el.kind) == Some(Zone::Condition))
+            .map(|element| Block {
+                element,
+                comment: String::new(),
+            })
             .collect();
-        let mut coils: Vec<Element> = rung
+        let mut coils: Vec<Block> = rung
             .elements
             .iter()
             .copied()
             .filter(|el| Zone::from_kind(el.kind) == Some(Zone::Coil))
+            .map(|element| Block {
+                element,
+                comment: String::new(),
+            })
             .collect();
-        conditions.sort_by_key(|el| el.col);
-        coils.sort_by_key(|el| el.col);
+        conditions.sort_by_key(|block| block.element.col);
+        coils.sort_by_key(|block| block.element.col);
         let mut widget = Self {
             rung: Rung {
                 id: rung.id,
@@ -181,6 +204,12 @@ impl RungWidget {
         self.rung
     }
 
+    /// Define o `RungId` (de acordo com a ordem no programa) e atualiza os elementos.
+    pub fn set_rung_id(&mut self, id: RungId) {
+        self.rung.id = id;
+        self.rebuild_rung();
+    }
+
     pub fn conditions_len(&self) -> usize {
         self.conditions.len()
     }
@@ -196,14 +225,14 @@ impl RungWidget {
         }
     }
 
-    fn zone_vec(&self, zone: Zone) -> &[Element] {
+    fn zone_vec(&self, zone: Zone) -> &[Block] {
         match zone {
             Zone::Condition => &self.conditions,
             Zone::Coil => &self.coils,
         }
     }
 
-    fn zone_vec_mut(&mut self, zone: Zone) -> &mut Vec<Element> {
+    fn zone_vec_mut(&mut self, zone: Zone) -> &mut Vec<Block> {
         match zone {
             Zone::Condition => &mut self.conditions,
             Zone::Coil => &mut self.coils,
@@ -244,7 +273,10 @@ impl RungWidget {
                 zone: Zone::Condition,
                 index,
             };
-            let element = slot.block_index().and_then(|b| self.conditions.get(b));
+            let element = slot
+                .block_index()
+                .and_then(|b| self.conditions.get(b))
+                .map(|block| &block.element);
             (slot, self.slot_col(slot), element)
         });
         let coils = (0..self.slot_count(Zone::Coil)).map(|index| {
@@ -252,15 +284,153 @@ impl RungWidget {
                 zone: Zone::Coil,
                 index,
             };
-            let element = slot.block_index().and_then(|b| self.coils.get(b));
+            let element = slot
+                .block_index()
+                .and_then(|b| self.coils.get(b))
+                .map(|block| &block.element);
             (slot, self.slot_col(slot), element)
         });
         conditions.chain(coils)
     }
 
     pub fn element(&self, slot: SlotRef) -> Option<&Element> {
+        self.block(slot).map(|block| &block.element)
+    }
+
+    pub fn element_mut(&mut self, slot: SlotRef) -> Option<&mut Element> {
+        slot.block_index()
+            .and_then(|b| self.zone_vec_mut(slot.zone).get_mut(b))
+            .map(|block| &mut block.element)
+    }
+
+    fn block(&self, slot: SlotRef) -> Option<&Block> {
         slot.block_index()
             .and_then(|b| self.zone_vec(slot.zone).get(b))
+    }
+
+    /// Comentário do bloco (exibido acima do item no rung).
+    pub fn element_comment(&self, slot: SlotRef) -> Option<&str> {
+        self.block(slot).map(|block| block.comment.as_str())
+    }
+
+    /// Acesso editável ao comentário do bloco (usado pelo painel de propriedades).
+    pub fn element_comment_mut(&mut self, slot: SlotRef) -> Option<&mut String> {
+        slot.block_index()
+            .and_then(|b| self.zone_vec_mut(slot.zone).get_mut(b))
+            .map(|block| &mut block.comment)
+    }
+
+    /// Define o comentário do bloco; acompanha o item quando ele é movido.
+    pub fn set_element_comment(&mut self, slot: SlotRef, comment: impl Into<String>) -> bool {
+        let Some(block) = slot
+            .block_index()
+            .and_then(|b| self.zone_vec_mut(slot.zone).get_mut(b))
+        else {
+            return false;
+        };
+        block.comment = comment.into();
+        true
+    }
+
+    /// Define o operando esquerdo (IN1) de um bloco e sincroniza `rung.elements`.
+    pub fn set_element_operand(&mut self, slot: SlotRef, operand: Option<Operand>) -> bool {
+        let Some(el) = self.element_mut(slot) else {
+            return false;
+        };
+        el.operand = operand;
+        self.rebuild_rung();
+        true
+    }
+
+    /// Define o operando direito (IN2) de um bloco e sincroniza `rung.elements`.
+    pub fn set_element_rhs(&mut self, slot: SlotRef, rhs: Option<Operand>) -> bool {
+        let Some(el) = self.element_mut(slot) else {
+            return false;
+        };
+        el.rhs = rhs;
+        self.rebuild_rung();
+        true
+    }
+
+    /// Troca o tipo de um bloco preservando o comentário e os operandos
+    /// compatíveis (mesma configuração quando o tipo muda entre coils ou entre
+    /// condicionais). Se a zona mudar, o bloco é movido e o novo slot é devolvido.
+    pub fn change_element_kind(
+        &mut self,
+        slot: SlotRef,
+        new_kind: LadderElementKind,
+        tags: &[Tag],
+    ) -> Option<SlotRef> {
+        let from_block = slot.block_index()?;
+        let old = self.zone_vec(slot.zone).get(from_block)?.clone();
+        let new_zone = Zone::from_kind(new_kind)?;
+
+        let is_bool_only = matches!(
+            new_kind,
+            LadderElementKind::NormalOpen
+                | LadderElementKind::NormalClosed
+                | LadderElementKind::Coil
+                | LadderElementKind::SetBool
+                | LadderElementKind::ResetBool
+        );
+        let is_compare = matches!(
+            new_kind,
+            LadderElementKind::Equal | LadderElementKind::NotEqual
+        );
+
+        let preserves_operand = |op: Operand| match op {
+            Operand::Tag(id) => {
+                let exists = tags.iter().any(|tag| tag.id == id);
+                if is_bool_only {
+                    tags.iter()
+                        .any(|tag| tag.id == id && tag.data_type == DataType::Bool)
+                } else {
+                    exists
+                }
+            }
+            Operand::Literal(_) => is_compare,
+        };
+        let operand = old.element.operand.filter(|&op| preserves_operand(op));
+
+        // IN2 só existe nas comparações e precisa ser compatível com IN1.
+        let rhs = if is_compare {
+            let lhs_t = operand.and_then(|op| operand_data_type(op, tags));
+            let rhs_t = old.element.rhs.and_then(|op| operand_data_type(op, tags));
+            old.element.rhs.filter(|_| match (lhs_t, rhs_t) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            })
+        } else {
+            None
+        };
+
+        let new_block = Block {
+            element: Element {
+                kind: new_kind,
+                rung: self.rung.id,
+                col: 0,
+                row: 0,
+                operand,
+                rhs,
+            },
+            comment: old.comment,
+        };
+
+        let new_slot = if new_zone == slot.zone {
+            self.zone_vec_mut(slot.zone)[from_block] = new_block;
+            slot
+        } else {
+            self.zone_vec_mut(slot.zone).remove(from_block);
+            let dest_vec = self.zone_vec_mut(new_zone);
+            let dest = from_block.min(dest_vec.len());
+            dest_vec.insert(dest, new_block);
+            SlotRef {
+                zone: new_zone,
+                index: 2 * dest + 1,
+            }
+        };
+        self.rebuild_rung();
+        Some(new_slot)
     }
 
     fn check_slot(&self, slot: SlotRef) -> Result<(), RungError> {
@@ -272,72 +442,86 @@ impl RungWidget {
 
     /// Aplica um drop: em gap insere; sobre bloco existente sobrescreve (paleta)
     /// ou troca de posição (bloco arrastado).
-    pub fn apply_drop(
-        &mut self,
-        to: SlotRef,
-        payload: DragPayload,
-        defaults: DropDefaults,
-    ) -> Result<(), RungError> {
+    pub fn apply_drop(&mut self, to: SlotRef, payload: DragPayload) -> Result<Option<SlotRef>, RungError> {
         self.check_slot(to)?;
+        let placed: (Zone, usize);
         match payload {
+            DragPayload::NewRung | DragPayload::Rung { .. } => {
+                return Err(RungError::NotABlock)
+            }
             DragPayload::Palette { kind } => {
                 let zone = Zone::from_kind(kind).unwrap_or(to.zone);
                 let len = self.blocks_len(zone);
+                // Todo item nasce com endereço nulo até uma tag ser escolhida.
                 let el = Element {
                     kind,
                     rung: self.id(),
                     col: self.slot_col(to),
                     row: 0,
-                    operand: defaults.operand,
-                    rhs: defaults.rhs,
+                    operand: None,
+                    rhs: None,
                 };
-                match (to.zone, to.block_index()) {
+                let new_block = Block {
+                    element: el,
+                    comment: String::new(),
+                };
+                let block = match (to.zone, to.block_index()) {
                     (to_zone, Some(block)) if to_zone == zone => {
                         // Sobrescreve o bloco, mantendo sua posição na zona.
-                        self.zone_vec_mut(zone)[block] = el;
+                        self.zone_vec_mut(zone)[block] = new_block;
+                        block
                     }
                     _ => {
-                        // Insere no gap ( ou no ponto correspondente da zona do item ).
+                        // Insere no gap (ou no ponto correspondente da zona do item).
                         let gap = to.gap_index().min(len);
                         if len >= MAX_BLOCKS_PER_ZONE {
                             return Err(RungError::BlockLimit);
                         }
-                        self.zone_vec_mut(zone).insert(gap, el);
+                        self.zone_vec_mut(zone).insert(gap, new_block);
+                        gap
                     }
-                }
+                };
+                placed = (zone, block);
             }
             DragPayload::Block { rung, from, .. } => {
                 if rung != self.id() {
                     return Err(RungError::ForeignRung);
                 }
                 if from == to {
-                    return Ok(());
+                    return Ok(None);
                 }
                 self.check_slot(from)?;
                 let Some(from_block) = from.block_index() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let target_zone = if to.zone == from.zone {
                     to.zone
                 } else {
-                    Zone::from_kind(self.zone_vec(from.zone)[from_block].kind).unwrap_or(to.zone)
+                    Zone::from_kind(self.zone_vec(from.zone)[from_block].element.kind)
+                        .unwrap_or(to.zone)
                 };
                 let moved = self.zone_vec_mut(from.zone).remove(from_block);
                 let dest_len = self.blocks_len(target_zone);
                 let dest_vec = self.zone_vec_mut(target_zone);
-                match to.block_index() {
+                let block = match to.block_index() {
                     Some(block) if to.zone == target_zone && block <= dest_len => {
                         dest_vec.insert(block, moved);
+                        block
                     }
                     _ => {
                         let gap = to.gap_index().min(dest_len);
                         dest_vec.insert(gap, moved);
+                        gap
                     }
-                }
+                };
+                placed = (target_zone, block);
             }
         }
         self.rebuild_rung();
-        Ok(())
+        Ok(Some(SlotRef {
+            zone: placed.0,
+            index: 2 * placed.1 + 1,
+        }))
     }
 
     /// Move (ou insere) um bloco entre dois rungs, mantendo a ordem canônica.
@@ -346,29 +530,31 @@ impl RungWidget {
         from_slot: SlotRef,
         to: &mut RungWidget,
         to_slot: SlotRef,
-    ) -> Result<(), RungError> {
+    ) -> Result<Option<SlotRef>, RungError> {
         from.check_slot(from_slot)?;
         to.check_slot(to_slot)?;
         let Some(from_block) = from_slot.block_index() else {
-            return Ok(());
+            return Ok(None);
         };
         let mut moved = from.zone_vec_mut(from_slot.zone).remove(from_block);
-        moved.rung = to.id();
-        let zone = Zone::from_kind(moved.kind).unwrap_or(to_slot.zone);
+        moved.element.rung = to.id();
+        let zone = Zone::from_kind(moved.element.kind).unwrap_or(to_slot.zone);
         let dest_len = to.blocks_len(zone);
         let dest_vec = to.zone_vec_mut(zone);
-        match (to_slot.zone, to_slot.block_index()) {
+        let placed = match (to_slot.zone, to_slot.block_index()) {
             (to_zone, Some(block)) if to_zone == zone && block <= dest_len => {
                 dest_vec.insert(block, moved);
+                block
             }
             _ => {
                 let gap = to_slot.gap_index().min(dest_len);
                 dest_vec.insert(gap, moved);
+                gap
             }
-        }
+        };
         from.rebuild_rung();
         to.rebuild_rung();
-        Ok(())
+        Ok(Some(SlotRef { zone, index: 2 * placed + 1 }))
     }
 
     /// Remove o bloco de um slot (gap é no-op). Usado pela tecla Delete.
@@ -398,7 +584,8 @@ impl RungWidget {
             (0u16, &mut self.conditions),
             (coil_base, &mut self.coils),
         ] {
-            for (i, el) in vec.iter_mut().enumerate() {
+            for (i, block) in vec.iter_mut().enumerate() {
+                let el = &mut block.element;
                 el.rung = self.rung.id;
                 el.col = zone_base + (2 * i + 1) as u16;
                 el.row = 0;
@@ -411,16 +598,9 @@ impl RungWidget {
 
 #[cfg(test)]
 mod tests {
-    use logic_core::model::{LadderElementKind as K, Operand, Rung, Value};
+    use logic_core::model::{LadderElementKind as K, Operand, Rung, Tag, Value};
 
-    use super::{DragPayload, DropDefaults, RungError, RungWidget, SlotRef, Zone};
-
-    fn defaults() -> DropDefaults {
-        DropDefaults {
-            operand: Some(Operand::Tag(1)),
-            rhs: Some(Operand::Literal(Value::Bool(false))),
-        }
-    }
+    use super::{DragPayload, RungError, RungWidget, SlotRef, Zone};
 
     fn slot(zone: Zone, index: usize) -> SlotRef {
         SlotRef { zone, index }
@@ -440,7 +620,6 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::NormalOpen,
                 },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.columns(), 5);
@@ -457,7 +636,6 @@ mod tests {
             .apply_drop(
                 slot(Zone::Coil, 0),
                 DragPayload::Palette { kind: K::Coil },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.rung().elements.len(), 1);
@@ -477,7 +655,6 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::SetBool,
                 },
-                defaults(),
             )
             .unwrap();
         let kinds: Vec<_> = widget.rung().elements.iter().map(|el| el.kind).collect();
@@ -492,7 +669,6 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::ResetBool,
                 },
-                defaults(),
             )
             .unwrap();
         let kinds: Vec<_> = widget.rung().elements.iter().map(|el| el.kind).collect();
@@ -510,14 +686,12 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::NormalOpen,
                 },
-                defaults(),
             )
             .unwrap();
         widget
             .apply_drop(
                 slot(Zone::Coil, 0),
                 DragPayload::Palette { kind: K::Coil },
-                defaults(),
             )
             .unwrap();
 
@@ -528,7 +702,6 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::NormalClosed,
                 },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.conditions_len(), 1);
@@ -542,7 +715,6 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::SetBool,
                 },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.coils_len(), 1);
@@ -558,21 +730,18 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::NormalOpen,
                 },
-                defaults(),
             )
             .unwrap();
         widget
             .apply_drop(
                 slot(Zone::Condition, 2),
                 DragPayload::Palette { kind: K::Equal },
-                defaults(),
             )
             .unwrap();
         widget
             .apply_drop(
                 slot(Zone::Coil, 0),
                 DragPayload::Palette { kind: K::Coil },
-                defaults(),
             )
             .unwrap();
 
@@ -595,7 +764,6 @@ mod tests {
             .apply_drop(
                 slot(Zone::Condition, 0),
                 DragPayload::Palette { kind: K::Coil },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.rung().elements[0].kind, K::Coil);
@@ -605,7 +773,6 @@ mod tests {
             .apply_drop(
                 slot(Zone::Coil, 2),
                 DragPayload::Palette { kind: K::Equal },
-                defaults(),
             )
             .unwrap();
         let kinds: Vec<_> = widget.rung().elements.iter().map(|el| el.kind).collect();
@@ -623,14 +790,12 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::NormalOpen,
                 },
-                defaults(),
             )
             .unwrap();
         widget
             .apply_drop(
                 slot(Zone::Condition, 2),
                 DragPayload::Palette { kind: K::Equal },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.rung().elements[0].kind, K::NormalOpen);
@@ -645,7 +810,6 @@ mod tests {
                     from: slot(Zone::Condition, 3),
                     kind: K::Equal,
                 },
-                defaults(),
             )
             .unwrap();
         assert_eq!(widget.rung().elements[0].kind, K::Equal);
@@ -662,6 +826,158 @@ mod tests {
         assert_eq!(other.rung().elements[0].kind, K::Equal);
         assert_eq!(other.rung().elements[0].rung, 2);
         assert_eq!(widget.rung().elements.len(), 1);
+    }
+
+    #[test]
+    fn element_comment_follows_block_and_is_not_domain_data() {
+        let mut widget = RungWidget::new(0);
+        widget
+            .apply_drop(
+                slot(Zone::Condition, 0),
+                DragPayload::Palette {
+                    kind: K::NormalOpen,
+                },
+            )
+            .unwrap();
+        let block = slot(Zone::Condition, 1);
+        assert_eq!(widget.element_comment(block), Some(""));
+        widget.set_element_comment(block, "botão de partida");
+        assert_eq!(widget.element_comment(block), Some("botão de partida"));
+        assert_eq!(widget.rung().elements.len(), 1); // comentário não entra no domínio
+
+        // Sobrescrever o item limpa o comentário.
+        widget
+            .apply_drop(
+                block,
+                DragPayload::Palette {
+                    kind: K::NormalClosed,
+                },
+            )
+            .unwrap();
+        assert_eq!(widget.element_comment(block), Some(""));
+
+        // Mover para outro rung leva o comentário junto.
+        widget.set_element_comment(block, "segurança");
+        let mut other = RungWidget::new(1);
+        RungWidget::move_element_between(
+            &mut widget,
+            block,
+            &mut other,
+            slot(Zone::Condition, 0),
+        )
+        .unwrap();
+        assert_eq!(widget.element_comment(block), None);
+        assert_eq!(
+            other.element_comment(slot(Zone::Condition, 1)),
+            Some("segurança")
+        );
+    }
+
+    #[test]
+    fn change_element_kind_preserves_compatible_configuration() {
+        let tags = [
+            Tag::new(0, "botao", Value::Bool(false)),
+            Tag::new(1, "contador", Value::Int(0)),
+        ];
+        let mut widget = RungWidget::new(1);
+
+        // Bobina -> Set -> Reset mantendo tag Bool e comentário.
+        widget
+            .apply_drop(
+                slot(Zone::Coil, 0),
+                DragPayload::Palette { kind: K::Coil },
+            )
+            .unwrap();
+        let coil = slot(Zone::Coil, 1);
+        widget.set_element_operand(coil, Some(Operand::Tag(0)));
+        widget.set_element_comment(coil, "motor");
+        assert_eq!(widget.change_element_kind(coil, K::SetBool, &tags), Some(coil));
+        let el = widget.element(coil).unwrap();
+        assert_eq!(el.kind, K::SetBool);
+        assert_eq!(el.operand, Some(Operand::Tag(0)));
+        assert_eq!(widget.element_comment(coil), Some("motor"));
+        assert_eq!(widget.change_element_kind(coil, K::ResetBool, &tags), Some(coil));
+        assert_eq!(widget.element(coil).unwrap().kind, K::ResetBool);
+
+        // Contato NA -> NF -> Equal -> NotEqual -> NA preserva o que é compatível.
+        widget
+            .apply_drop(
+                slot(Zone::Condition, 0),
+                DragPayload::Palette { kind: K::NormalOpen },
+            )
+            .unwrap();
+        let cond = slot(Zone::Condition, 1);
+        widget.set_element_operand(cond, Some(Operand::Tag(0)));
+        widget.set_element_comment(cond, "partida");
+        assert_eq!(
+            widget.change_element_kind(cond, K::NormalClosed, &tags),
+            Some(cond)
+        );
+        assert_eq!(widget.element(cond).unwrap().kind, K::NormalClosed);
+        assert_eq!(widget.element(cond).unwrap().operand, Some(Operand::Tag(0)));
+
+        assert_eq!(widget.change_element_kind(cond, K::Equal, &tags), Some(cond));
+        let el = widget.element(cond).unwrap();
+        assert_eq!(el.kind, K::Equal);
+        assert_eq!(el.operand, Some(Operand::Tag(0)));
+        assert_eq!(el.rhs, None);
+
+        widget.set_element_rhs(cond, Some(Operand::Literal(Value::Bool(true))));
+        assert_eq!(widget.change_element_kind(cond, K::NotEqual, &tags), Some(cond));
+        let el = widget.element(cond).unwrap();
+        assert_eq!(el.kind, K::NotEqual);
+        assert_eq!(el.operand, Some(Operand::Tag(0)));
+        assert_eq!(el.rhs, Some(Operand::Literal(Value::Bool(true))));
+        assert_eq!(widget.element_comment(cond), Some("partida"));
+
+        // Literais não são aceitos em contatos: ao virar NA, operandos são limpos.
+        widget.set_element_operand(cond, Some(Operand::Literal(Value::Int(10))));
+        widget.set_element_rhs(cond, Some(Operand::Literal(Value::Int(5))));
+        assert_eq!(
+            widget.change_element_kind(cond, K::NormalOpen, &tags),
+            Some(cond)
+        );
+        let el = widget.element(cond).unwrap();
+        assert_eq!(el.operand, None);
+        assert_eq!(el.rhs, None);
+        assert_eq!(widget.element_comment(cond), Some("partida"));
+
+        // Trocar para comparação preserva tag Int (qualquer tipo em Equal/NotEqual).
+        widget
+            .apply_drop(
+                slot(Zone::Condition, 0),
+                DragPayload::Palette { kind: K::Equal },
+            )
+            .unwrap();
+        let cmp = slot(Zone::Condition, 1);
+        widget.set_element_operand(cmp, Some(Operand::Tag(1)));
+        assert_eq!(
+            widget.change_element_kind(cmp, K::NotEqual, &tags),
+            Some(cmp)
+        );
+        assert_eq!(widget.element(cmp).unwrap().operand, Some(Operand::Tag(1)));
+
+        // Mudar de zona move o bloco e devolve o novo slot, preservando dados.
+        widget.set_element_operand(coil, Some(Operand::Tag(0)));
+        let moved = widget.change_element_kind(coil, K::NormalOpen, &tags).unwrap();
+        assert_eq!(moved.zone, Zone::Condition);
+        assert_eq!(widget.element(moved).unwrap().kind, K::NormalOpen);
+        assert_eq!(widget.element(moved).unwrap().operand, Some(Operand::Tag(0)));
+        assert_eq!(widget.element_comment(moved), Some("motor"));
+        assert_eq!(widget.coils_len(), 0);
+        assert_eq!(widget.rung().elements.len(), widget.conditions_len());
+    }
+
+    #[test]
+    fn rung_drag_payload_is_not_a_block() {
+        let mut widget = RungWidget::new(1);
+        assert_eq!(
+            widget.apply_drop(
+                slot(Zone::Condition, 0),
+                DragPayload::Rung { from: 0 },
+            ),
+            Err(RungError::NotABlock)
+        );
     }
 
     #[test]
@@ -687,7 +1003,6 @@ mod tests {
                 DragPayload::Palette {
                     kind: K::NormalOpen,
                 },
-                defaults()
             ),
             Err(RungError::OutOfRange)
         );

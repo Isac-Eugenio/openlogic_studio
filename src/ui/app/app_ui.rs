@@ -1,5 +1,6 @@
 use crate::ui::{
     app::app::StudioApp,
+    dialogs,
     left_panel::left_panel_ui::LeftPanelUi,
     menu_bar::menu_bar_ui,
     program::program_ui::ProgramUi,
@@ -24,5 +25,8 @@ impl eframe::App for StudioApp {
             let mut program = ProgramUi::new(self);
             let _ = program.ui(ui);
         }
+        let ctx = ui.ctx().clone();
+        dialogs::show_new_project_dialog(&ctx, self);
+        dialogs::show_new_function_dialog(&ctx, self);
     }
 }

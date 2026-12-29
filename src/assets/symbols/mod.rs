@@ -1,4 +1,6 @@
 pub mod wire_symbol;
+pub mod new_block_symbol;
+pub mod function_symbol;
 pub mod new_rung_symbol;
 pub mod start_rung_symbol;
 pub mod end_rung_symbol;

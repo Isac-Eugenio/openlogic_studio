@@ -37,7 +37,7 @@ impl Zone {
     pub const fn from_kind(kind: LadderElementKind) -> Option<Self> {
         use LadderElementKind::*;
         match kind {
-            NormalOpen | NormalClosed | Equal | NotEqual => Some(Self::Condition),
+            NormalOpen | NormalClosed | Equal | NotEqual | Function => Some(Self::Condition),
             Coil | SetBool | ResetBool => Some(Self::Coil),
         }
     }
@@ -88,6 +88,8 @@ pub enum DragPayload {
     /// Arraste de "New Rung" na paleta: soltar nas extremidades (ou no centro
     /// quando não há rungs) insere uma rung nova.
     NewRung,
+    /// Item "Novo bloco" da paleta (abre a criação de arquivo; não vai para o rung).
+    NewFile,
     /// Arraste de uma rung inteira pela numeração/START_RUNG para reordenar.
     Rung { from: usize },
     Block {
@@ -108,10 +110,10 @@ pub enum RungError {
 impl core::fmt::Display for RungError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::ForeignRung => write!(f, "bloco pertence a outro rung"),
-            Self::OutOfRange => write!(f, "posição fora do rung"),
+            Self::ForeignRung => write!(f, "bloco pertence a outro degrau"),
+            Self::OutOfRange => write!(f, "posição fora do degrau"),
             Self::BlockLimit => write!(f, "limite de blocos atingido"),
-            Self::NotABlock => write!(f, "carga não é um bloco de rung"),
+            Self::NotABlock => write!(f, "carga não é um bloco de degrau"),
         }
     }
 }
@@ -352,6 +354,36 @@ impl RungWidget {
         true
     }
 
+    /// Define a função do projeto chamada por um bloco `Function`.
+    pub fn set_element_function(&mut self, slot: SlotRef, function: Option<u32>) -> bool {
+        let Some(el) = self.element_mut(slot) else {
+            return false;
+        };
+        if el.kind != LadderElementKind::Function {
+            return false;
+        }
+        el.function = function;
+        self.rebuild_rung();
+        true
+    }
+
+    /// Limpa a referência a uma função removida do projeto.
+    pub fn clear_function(&mut self, function: u32) -> bool {
+        let mut changed = false;
+        for vec in [&mut self.conditions, &mut self.coils] {
+            for block in vec.iter_mut() {
+                if block.element.function == Some(function) {
+                    block.element.function = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rebuild_rung();
+        }
+        changed
+    }
+
     /// Troca o tipo de um bloco preservando o comentário e os operandos
     /// compatíveis (mesma configuração quando o tipo muda entre coils ou entre
     /// condicionais). Se a zona mudar, o bloco é movido e o novo slot é devolvido.
@@ -377,6 +409,8 @@ impl RungWidget {
             new_kind,
             LadderElementKind::Equal | LadderElementKind::NotEqual
         );
+        let is_function = matches!(new_kind, LadderElementKind::Function);
+        let function = if is_function { old.element.function } else { None };
 
         let preserves_operand = |op: Operand| match op {
             Operand::Tag(id) => {
@@ -390,7 +424,11 @@ impl RungWidget {
             }
             Operand::Literal(_) => is_compare,
         };
-        let operand = old.element.operand.filter(|&op| preserves_operand(op));
+        let operand = if is_function {
+            None
+        } else {
+            old.element.operand.filter(|&op| preserves_operand(op))
+        };
 
         // IN2 só existe nas comparações e precisa ser compatível com IN1.
         let rhs = if is_compare {
@@ -412,6 +450,7 @@ impl RungWidget {
                 row: 0,
                 operand,
                 rhs,
+                function: function,
             },
             comment: old.comment,
         };
@@ -446,7 +485,7 @@ impl RungWidget {
         self.check_slot(to)?;
         let placed: (Zone, usize);
         match payload {
-            DragPayload::NewRung | DragPayload::Rung { .. } => {
+            DragPayload::NewRung | DragPayload::NewFile | DragPayload::Rung { .. } => {
                 return Err(RungError::NotABlock)
             }
             DragPayload::Palette { kind } => {
@@ -460,6 +499,7 @@ impl RungWidget {
                     row: 0,
                     operand: None,
                     rhs: None,
+                    function: None,
                 };
                 let new_block = Block {
                     element: el,
@@ -966,6 +1006,32 @@ mod tests {
         assert_eq!(widget.element_comment(moved), Some("motor"));
         assert_eq!(widget.coils_len(), 0);
         assert_eq!(widget.rung().elements.len(), widget.conditions_len());
+    }
+
+    #[test]
+    fn function_item_is_accepted_as_condition_block() {
+        let mut widget = RungWidget::new(1);
+        let placed = widget
+            .apply_drop(
+                slot(Zone::Condition, 0),
+                DragPayload::Palette {
+                    kind: K::Function,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(placed, slot(Zone::Condition, 1));
+        assert_eq!(widget.conditions_len(), 1);
+        assert_eq!(widget.rung().elements[0].kind, K::Function);
+        assert_eq!(widget.rung().elements[0].operand, None);
+
+        // Também pode ser trocado por outro tipo e removido como qualquer bloco.
+        let changed = widget
+            .change_element_kind(placed, K::NormalOpen, &[])
+            .unwrap();
+        assert_eq!(widget.element(changed).unwrap().kind, K::NormalOpen);
+        widget.delete_slot(changed).unwrap();
+        assert!(widget.rung().elements.is_empty());
     }
 
     #[test]

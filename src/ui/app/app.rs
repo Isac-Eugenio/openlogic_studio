@@ -1,16 +1,26 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use heapless::Vec;
 use logic_core::model::{
-    DataType, Element, LadderElementKind, Operand, Program, Rung, RungId, Tag, TagId, Value,
+    DataType, Element, LadderElementKind, Language, Operand, Rung, RungId, Tag, TagId, Value,
 };
 use logic_protocol::{EspChip::Esp32c3, TargetSetup};
 
+use crate::core::project::{
+    FunctionId, Project, ProjectError, ProjectFunction, TagTable, TagTableId,
+};
 use crate::core::repository::CoreRepository;
 use crate::widgets::rung::rung::{DragPayload, RungWidget, Selection, SlotRef, Zone};
 
 const MAX_TAGS: usize = 64;
 const MAX_RUNGS: usize = 64;
+
+/// Estado do editor de rungs de uma função (para trocar de aba sem perder edição).
+#[derive(Clone, Default)]
+struct EditorSnapshot {
+    rungs: std::vec::Vec<RungWidget>,
+    comments: BTreeMap<usize, String>,
+}
 
 pub struct StudioApp {
     repo: CoreRepository,
@@ -21,14 +31,21 @@ pub struct StudioApp {
     show_program: bool,
     items_height: f32,
 
-    target: TargetSetup,
-    tags: Vec<Tag, MAX_TAGS>,
+    project: Project,
     rungs: Vec<RungWidget, MAX_RUNGS>,
     selection: Selection,
+
+    // Abas de funções abertas no editor central.
+    open_functions: std::vec::Vec<FunctionId>,
+    active_function: Option<FunctionId>,
+    editor_minimized: bool,
+    saved_editors: BTreeMap<FunctionId, EditorSnapshot>,
 }
 
 impl Default for StudioApp {
     fn default() -> Self {
+        let mut project = Project::default();
+        project.program.target = TargetSetup::new(Esp32c3);
         Self {
             repo: CoreRepository::new(),
             comments: BTreeMap::new(),
@@ -37,10 +54,13 @@ impl Default for StudioApp {
             show_project: true,
             show_program: true,
             items_height: 260.0,
-            target: TargetSetup::new(Esp32c3),
-            tags: Vec::new(),
+            project,
             rungs: Vec::new(),
             selection: Selection::None,
+            open_functions: vec![0],
+            active_function: Some(0),
+            editor_minimized: false,
+            saved_editors: BTreeMap::new(),
         }
     }
 }
@@ -58,26 +78,250 @@ impl StudioApp {
         app
     }
 
+    // --- Projeto ---
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn project_mut(&mut self) -> &mut Project {
+        &mut self.project
+    }
+
+    /// Cria um projeto novo, limpa o programa/rungs e mantém o alvo padrão.
+    pub fn new_project(&mut self, name: &str, language: Language) {
+        let name = if name.trim().is_empty() {
+            "Projeto"
+        } else {
+            name.trim()
+        };
+        self.project = Project::new(name);
+        self.project.language = language;
+        self.rungs.clear();
+        self.comments.clear();
+        self.selection = Selection::None;
+        self.open_functions.clear();
+        self.open_functions.push(0);
+        self.active_function = Some(0);
+        self.editor_minimized = false;
+        self.saved_editors.clear();
+        self.sync_repo();
+    }
+
     // --- Target ---
     pub fn get_target(&self) -> &TargetSetup {
-        &self.target
+        &self.project.program.target
     }
 
     pub fn set_target(&mut self, target: TargetSetup) {
-        self.target = target;
+        self.project.program.target = target;
     }
 
     // --- Tags ---
     pub fn get_tags(&self) -> &[Tag] {
-        self.tags.as_slice()
+        self.project.program.tags.as_slice()
     }
 
     pub fn set_tags(&mut self, tags: Vec<Tag, MAX_TAGS>) {
-        self.tags = tags;
+        self.project.set_tags(tags.into_iter().collect());
     }
 
     pub fn add_tag(&mut self, tag: Tag) -> Result<(), Tag> {
-        self.tags.push(tag)
+        if self.project.program.tags.len() >= MAX_TAGS {
+            return Err(tag);
+        }
+        self.project.add_tag_default(tag)
+    }
+
+    // --- Tabelas de tags (visão de front-end sobre `Program.tags`) ---
+    pub fn tag_tables(&self) -> &[TagTable] {
+        &self.project.tag_tables
+    }
+
+    pub fn tags_in_table(&self, table_id: TagTableId) -> std::vec::Vec<Tag> {
+        self.project.tags_in_table(table_id)
+    }
+
+    pub fn add_tag_table(&mut self, name: &str) -> Result<TagTableId, ProjectError> {
+        self.project.add_tag_table(name)
+    }
+
+    pub fn rename_tag_table(&mut self, table_id: TagTableId, name: &str) -> bool {
+        self.project.rename_tag_table(table_id, name)
+    }
+
+    pub fn delete_tag_table(&mut self, table_id: TagTableId) -> bool {
+        self.project.delete_tag_table(table_id)
+    }
+
+    pub fn next_tag_id(&self) -> TagId {
+        self.project.next_tag_id()
+    }
+
+    pub fn add_tag_to_table(&mut self, table_id: TagTableId, tag: Tag) -> Result<(), Tag> {
+        if self.project.program.tags.len() >= MAX_TAGS {
+            return Err(tag);
+        }
+        self.project.add_tag(table_id, tag)
+    }
+
+    pub fn edit_tag(&mut self, tag: Tag) -> bool {
+        self.project.edit_tag(tag)
+    }
+
+    pub fn is_tag_constant(&self, id: TagId) -> bool {
+        self.project.is_tag_constant(id)
+    }
+
+    pub fn set_tag_constant(&mut self, id: TagId, constant: bool) -> bool {
+        self.project.set_tag_constant(id, constant)
+    }
+
+    pub fn delete_tag(&mut self, id: TagId) -> bool {
+        self.project.delete_tag(id).is_some()
+    }
+
+    // --- Funções do projeto ---
+    pub fn functions(&self) -> &[ProjectFunction] {
+        &self.project.functions
+    }
+
+    pub fn add_function(&mut self, name: &str) -> Result<FunctionId, ProjectError> {
+        self.project.add_function(name)
+    }
+
+    pub fn delete_function(&mut self, id: FunctionId) -> bool {
+        let removed = self.project.delete_function(id);
+        if removed {
+            self.close_function(id);
+            self.saved_editors.remove(&id);
+            for widget in &mut self.rungs {
+                widget.clear_function(id);
+            }
+            for snapshot in self.saved_editors.values_mut() {
+                for widget in &mut snapshot.rungs {
+                    widget.clear_function(id);
+                }
+            }
+            for function in &mut self.project.functions {
+                for rung in &mut function.rungs {
+                    for element in &mut rung.elements {
+                        if element.kind == LadderElementKind::Function
+                            && element.function == Some(id)
+                        {
+                            element.function = None;
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn open_functions(&self) -> &[FunctionId] {
+        &self.open_functions
+    }
+
+    pub fn active_function(&self) -> Option<FunctionId> {
+        self.active_function
+    }
+
+    /// Abre (ou ativa) uma função na barra de abas do editor central.
+    pub fn open_function(&mut self, id: FunctionId) {
+        if self.project.function(id).is_none() {
+            return;
+        }
+        if !self.open_functions.contains(&id) {
+            self.open_functions.push(id);
+        }
+        if self.active_function != Some(id) {
+            self.save_current_editor();
+            self.load_editor(id);
+        }
+        self.editor_minimized = false;
+    }
+
+    pub fn activate_function(&mut self, id: FunctionId) {
+        if !self.open_functions.contains(&id) {
+            return;
+        }
+        if self.active_function != Some(id) {
+            self.save_current_editor();
+            self.load_editor(id);
+        }
+    }
+
+    /// Fecha a aba da função (ela continua existindo no projeto).
+    pub fn close_function(&mut self, id: FunctionId) {
+        self.open_functions.retain(|&function_id| function_id != id);
+        if self.active_function == Some(id) {
+            if let Some(next_id) = self.open_functions.last().copied() {
+                self.load_editor(next_id);
+            } else {
+                self.active_function = None;
+                self.rungs.clear();
+                self.comments.clear();
+                self.selection = Selection::None;
+            }
+        }
+    }
+
+    /// Salva o editor da aba atual no snapshot e no modelo da função.
+    fn save_current_editor(&mut self) {
+        let Some(id) = self.active_function else {
+            return;
+        };
+        self.renumber_rungs();
+        let snapshot = EditorSnapshot {
+            rungs: self.rungs.iter().cloned().collect(),
+            comments: self.comments.clone(),
+        };
+        if let Some(function) = self.project.functions.iter_mut().find(|f| f.id == id) {
+            function.rungs = self.rungs.iter().map(RungWidget::to_rung).collect();
+        }
+        self.saved_editors.insert(id, snapshot);
+    }
+
+    /// Carrega o editor de uma função (ou do main, id 0).
+    fn load_editor(&mut self, id: FunctionId) {
+        let snapshot = if let Some(saved) = self.saved_editors.get(&id) {
+            Some(saved.clone())
+        } else if id != 0 {
+            self.project.function(id).map(|function| EditorSnapshot {
+                rungs: function.rungs.iter().cloned().map(RungWidget::from_rung).collect(),
+                comments: BTreeMap::new(),
+            })
+        } else {
+            Some(EditorSnapshot {
+                rungs: self
+                    .project
+                    .program
+                    .rungs
+                    .iter()
+                    .cloned()
+                    .map(RungWidget::from_rung)
+                    .collect(),
+                comments: BTreeMap::new(),
+            })
+        };
+
+        let EditorSnapshot { rungs: widgets, comments } = snapshot.unwrap_or_default();
+        self.rungs.clear();
+        for widget in widgets {
+            if self.rungs.push(widget).is_err() {
+                break;
+            }
+        }
+        self.comments = comments;
+        self.selection = Selection::None;
+        self.active_function = Some(id);
+    }
+
+    pub fn is_editor_minimized(&self) -> bool {
+        self.editor_minimized
+    }
+
+    pub fn set_editor_minimized(&mut self, minimized: bool) {
+        self.editor_minimized = minimized;
     }
 
     // --- Rungs ---
@@ -96,7 +340,7 @@ impl StudioApp {
 
     /// Acesso disjunto para a UI (tags + rungs editáveis + comentários).
     pub fn ui_parts_mut(&mut self) -> (&[Tag], &mut [RungWidget], &mut BTreeMap<usize, String>) {
-        (&self.tags, &mut self.rungs, &mut self.comments)
+        (&self.project.program.tags, &mut self.rungs, &mut self.comments)
     }
 
     pub fn set_rungs(&mut self, rungs: Vec<Rung, MAX_RUNGS>) {
@@ -165,10 +409,13 @@ impl StudioApp {
         let Some(el) = widget.element(slot) else {
             return;
         };
+        if el.kind == LadderElementKind::Function {
+            return;
+        }
         let valid = if is_bool_only(el.kind) {
-            can_assign_bool_operand(operand, &self.tags)
+            can_assign_bool_operand(operand, &self.project.program.tags)
         } else {
-            can_assign_compare_operand(operand, el.rhs, &self.tags)
+            can_assign_compare_operand(operand, el.rhs, &self.project.program.tags)
         };
         if valid {
             widget.set_element_operand(slot, operand);
@@ -190,7 +437,7 @@ impl StudioApp {
         ) {
             return;
         }
-        if can_assign_compare_operand(rhs, el.operand, &self.tags) {
+        if can_assign_compare_operand(rhs, el.operand, &self.project.program.tags) {
             widget.set_element_rhs(slot, rhs);
         }
     }
@@ -216,14 +463,37 @@ impl StudioApp {
         ) {
             return false;
         }
-        if !can_assign_compare_operand(lhs, rhs, &self.tags)
-            || !can_assign_compare_operand(rhs, lhs, &self.tags)
+        if !can_assign_compare_operand(lhs, rhs, &self.project.program.tags)
+            || !can_assign_compare_operand(rhs, lhs, &self.project.program.tags)
         {
             return false;
         }
         widget.set_element_operand(slot, lhs);
         widget.set_element_rhs(slot, rhs);
         true
+    }
+
+    /// Define a função do projeto chamada por um bloco `Function`.
+    pub fn set_element_function(
+        &mut self,
+        rung_index: usize,
+        slot: SlotRef,
+        function: Option<FunctionId>,
+    ) {
+        if let Some(id) = function {
+            if !self.project.functions.iter().any(|f| f.id == id) {
+                return;
+            }
+        }
+        let Some(widget) = self.rungs.get_mut(rung_index) else {
+            return;
+        };
+        let is_function = widget
+            .element(slot)
+            .is_some_and(|el| el.kind == LadderElementKind::Function);
+        if is_function {
+            widget.set_element_function(slot, function);
+        }
     }
 
     /// Troca o tipo de um item mantendo sua configuração compatível (operandos
@@ -235,7 +505,7 @@ impl StudioApp {
         new_kind: LadderElementKind,
     ) -> Option<SlotRef> {
         let widget = self.rungs.get_mut(rung_index)?;
-        widget.change_element_kind(slot, new_kind, &self.tags)
+        widget.change_element_kind(slot, new_kind, &self.project.program.tags)
     }
 
     /// Move uma rung (com todos os seus blocos, operandos, comentários de rung
@@ -286,12 +556,12 @@ impl StudioApp {
     ) -> Option<(usize, SlotRef)> {
         let target_id = self.rungs.get(rung_index).map(RungWidget::id)?;
         match payload {
-            DragPayload::NewRung | DragPayload::Rung { .. } => None,
+            DragPayload::NewRung | DragPayload::NewFile | DragPayload::Rung { .. } => None,
             DragPayload::Palette { kind } => {
                 let widget = self.rungs.get_mut(rung_index)?;
                 // Drop no centro de um bloco: modo "substituir tipo" sem perder configuração.
                 if !to.is_gap() && Zone::from_kind(kind) == Some(to.zone) {
-                    if let Some(slot) = widget.change_element_kind(to, kind, &self.tags) {
+                    if let Some(slot) = widget.change_element_kind(to, kind, &self.project.program.tags) {
                         return Some((rung_index, slot));
                     }
                 }
@@ -466,13 +736,15 @@ impl StudioApp {
 
     // --- Sincronização explícita com o repositório ---
     pub fn sync_repo(&mut self) {
-        self.renumber_rungs();
-        let pg = Program {
-            target: self.target.clone(),
-            tags: self.tags.iter().cloned().collect(),
-            rungs: self.rungs.iter().map(RungWidget::to_rung).collect(),
-        };
-        self.repo.replace_program(pg);
+        self.save_current_editor();
+        let main_rungs: std::vec::Vec<Rung> = self
+            .saved_editors
+            .get(&0)
+            .map(|snapshot| snapshot.rungs.iter().map(RungWidget::to_rung).collect())
+            .unwrap_or_default();
+        self.project.program.rungs =
+            merge_called_function_rungs(&main_rungs, &self.project.functions);
+        self.repo.replace_program(self.project.program.clone());
         let _ = self.repo.compile();
         let _ = self.repo.load();
     }
@@ -545,6 +817,58 @@ fn can_assign_compare_operand(
         (Some(a), Some(b)) => a == b,
         _ => true,
     }
+}
+
+/// Une as rungs das funções chamadas por blocos `Function` às rungs do main.
+fn merge_called_function_rungs(
+    main_rungs: &[Rung],
+    functions: &[ProjectFunction],
+) -> std::vec::Vec<Rung> {
+    fn collect_calls(rungs: &[Rung], queue: &mut std::vec::Vec<FunctionId>) {
+        for rung in rungs {
+            for element in &rung.elements {
+                if element.kind == LadderElementKind::Function {
+                    if let Some(id) = element.function {
+                        queue.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result: std::vec::Vec<Rung> = main_rungs.to_vec();
+    let mut next_id = result
+        .iter()
+        .map(|rung| rung.id)
+        .max()
+        .map_or(0, |id| id.saturating_add(1));
+    let mut queue: std::vec::Vec<FunctionId> = std::vec::Vec::new();
+    collect_calls(main_rungs, &mut queue);
+
+    let mut seen: BTreeSet<FunctionId> = BTreeSet::new();
+    let mut index = 0;
+    while index < queue.len() {
+        let function_id = queue[index];
+        index += 1;
+        if !seen.insert(function_id) {
+            continue;
+        }
+        let Some(function) = functions.iter().find(|f| f.id == function_id) else {
+            continue;
+        };
+        let mut added: std::vec::Vec<Rung> = function.rungs.clone();
+        for rung in &mut added {
+            let new_id = next_id;
+            next_id = next_id.saturating_add(1);
+            rung.id = new_id;
+            for element in &mut rung.elements {
+                element.rung = new_id;
+            }
+        }
+        collect_calls(&added, &mut queue);
+        result.extend(added);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1047,5 +1371,153 @@ mod tests {
 
         app.sync_repo();
         assert!(app.get_repo().compile().is_ok());
+    }
+
+    #[test]
+    fn function_block_stores_selected_project_function() {
+        use crate::widgets::rung::rung::{DragPayload, SlotRef, Zone};
+        use logic_core::model::LadderElementKind as K;
+
+        let mut app = StudioApp::new();
+        app.add_new_rung().unwrap();
+        let fid = app.add_function("controle").unwrap();
+        let gap = SlotRef {
+            zone: Zone::Condition,
+            index: 0,
+        };
+        let (rung, slot) = app
+            .apply_drop(0, gap, DragPayload::Palette { kind: K::Function })
+            .unwrap();
+        assert_eq!(app.get_element(rung, slot).unwrap().function, None);
+
+        app.set_element_function(rung, slot, Some(fid));
+        assert_eq!(app.get_element(rung, slot).unwrap().function, Some(fid));
+
+        // Função inexistente é ignorada.
+        app.set_element_function(rung, slot, Some(999));
+        assert_eq!(app.get_element(rung, slot).unwrap().function, Some(fid));
+
+        // Excluir a função limpa a referência do bloco.
+        assert!(app.delete_function(fid));
+        assert_eq!(app.get_element(rung, slot).unwrap().function, None);
+
+        let fid2 = app.add_function("controle2").unwrap();
+        app.set_element_function(rung, slot, Some(fid2));
+        assert_eq!(app.get_element(rung, slot).unwrap().function, Some(fid2));
+        app.set_element_function(rung, slot, None);
+        assert_eq!(app.get_element(rung, slot).unwrap().function, None);
+    }
+
+    #[test]
+    fn function_rungs_are_merged_into_program_when_called_in_main() {
+        use crate::widgets::rung::rung::{DragPayload, SlotRef, Zone};
+        use logic_core::model::LadderElementKind as K;
+
+        let mut app = StudioApp::new();
+        let fid = app.add_function("controle").unwrap();
+
+        // Edita a função como se fosse o main.
+        app.open_function(fid);
+        assert_eq!(app.active_function(), Some(fid));
+        app.add_new_rung().unwrap();
+        let (r, s) = app
+            .apply_drop(
+                0,
+                SlotRef {
+                    zone: Zone::Condition,
+                    index: 0,
+                },
+                DragPayload::Palette {
+                    kind: K::NormalOpen,
+                },
+            )
+            .unwrap();
+        app.set_element_tag(r, s, Some(0));
+        let (r, s) = app
+            .apply_drop(
+                0,
+                SlotRef {
+                    zone: Zone::Coil,
+                    index: 0,
+                },
+                DragPayload::Palette { kind: K::Coil },
+            )
+            .unwrap();
+        app.set_element_tag(r, s, Some(1));
+
+        // Volta para a main e chama a função.
+        app.activate_function(0);
+        assert_eq!(app.active_function(), Some(0));
+        assert!(app.get_rungs().is_empty());
+        app.add_new_rung().unwrap();
+        let (r, s) = app
+            .apply_drop(
+                0,
+                SlotRef {
+                    zone: Zone::Condition,
+                    index: 0,
+                },
+                DragPayload::Palette { kind: K::Function },
+            )
+            .unwrap();
+        app.set_element_function(r, s, Some(fid));
+        let (r, s) = app
+            .apply_drop(
+                0,
+                SlotRef {
+                    zone: Zone::Coil,
+                    index: 0,
+                },
+                DragPayload::Palette { kind: K::Coil },
+            )
+            .unwrap();
+        app.set_element_tag(r, s, Some(1));
+
+        app.sync_repo();
+        let program = &app.project().program;
+        assert_eq!(program.rungs.len(), 2);
+        assert_eq!(program.rungs[0].id, 0);
+        assert_eq!(program.rungs[0].elements[0].kind, K::Function);
+        assert_eq!(program.rungs[0].elements[0].function, Some(fid));
+        assert_eq!(program.rungs[1].id, 1);
+        assert_eq!(program.rungs[1].elements[0].kind, K::NormalOpen);
+        assert_eq!(program.rungs[1].elements[0].rung, 1);
+        assert_eq!(app.project().function(fid).unwrap().rungs.len(), 1);
+        assert!(app.get_repo().compile().is_ok());
+
+        // A função continua com a própria rung ao voltar para a aba dela.
+        app.activate_function(fid);
+        assert_eq!(app.get_rungs().len(), 1);
+        assert_eq!(app.get_rungs()[0].id, 0);
+    }
+
+    #[test]
+    fn new_project_resets_and_function_tabs_work() {
+        let mut app = StudioApp::new();
+        app.add_new_rung().unwrap();
+        let id = app.add_function("fb_1").unwrap();
+        assert_eq!(app.open_functions(), &[0]);
+
+        app.open_function(id);
+        assert_eq!(app.active_function(), Some(id));
+        assert_eq!(app.open_functions(), &[0, id]);
+
+        app.close_function(id);
+        assert_eq!(app.active_function(), Some(0));
+        assert_eq!(app.open_functions(), &[0]);
+
+        app.open_function(id);
+        assert!(app.delete_function(id));
+        assert_eq!(app.open_functions(), &[0]);
+        assert_eq!(app.functions().len(), 1);
+
+        app.new_project("Outro", logic_core::model::Language::Ladder);
+        assert_eq!(app.project().name, "Outro");
+        assert_eq!(app.rungs_len(), 0);
+        assert_eq!(app.functions().len(), 1);
+        assert_eq!(app.functions()[0].name, "main");
+        assert_eq!(app.open_functions(), &[0]);
+        assert_eq!(app.active_function(), Some(0));
+        assert!(!app.is_editor_minimized());
     }
 }

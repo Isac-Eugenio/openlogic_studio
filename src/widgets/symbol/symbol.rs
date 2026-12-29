@@ -35,9 +35,11 @@ pub use crate::assets::symbols::reset_coil_symbol::RESET_COIL;
 pub use crate::assets::symbols::set_coil_symbol::SET_COIL;
 pub use crate::assets::symbols::start_rung_symbol::START_RUNG;
 pub use crate::assets::symbols::wire_symbol::WIRE;
+pub use crate::assets::symbols::new_block_symbol::NEW_BLOCK;
+pub use crate::assets::symbols::function_symbol::FUNCTION;
 pub use crate::constants::constants::*;
 
-pub const ALL: [&Symbol; 11] = [
+pub const ALL: [&Symbol; 13] = [
     &WIRE,
     &NORMAL_OPEN,
     &NORMAL_CLOSED,
@@ -49,6 +51,8 @@ pub const ALL: [&Symbol; 11] = [
     &START_RUNG,
     &END_RUNG,
     &NEW_RUNG,
+    &NEW_BLOCK,
+    &FUNCTION,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +165,9 @@ assert_aligned!(
     NOT_EQUAL,
     START_RUNG,
     END_RUNG,
-    NEW_RUNG
+    NEW_RUNG,
+    NEW_BLOCK,
+    FUNCTION
 );
 
 pub fn symbol_for(kind: LadderElementKind) -> &'static Symbol {
@@ -173,6 +179,7 @@ pub fn symbol_for(kind: LadderElementKind) -> &'static Symbol {
         LadderElementKind::ResetBool => &RESET_COIL,
         LadderElementKind::Equal => &EQUAL,
         LadderElementKind::NotEqual => &NOT_EQUAL,
+        LadderElementKind::Function => &FUNCTION,
     }
 }
 

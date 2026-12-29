@@ -2,18 +2,24 @@ use egui::{Align2, CursorIcon, FontId, InnerResponse, Pos2, Sense, Stroke, Strok
 use logic_core::model::{DataType, LadderElementKind, Operand, Tag, TagId, Value};
 
 use crate::{
-    ui::app::app::{StudioApp, is_bool_only},
+    ui::{
+        app::app::{StudioApp, is_bool_only, operand_data_type},
+        dialogs,
+    },
     widgets::{
-        rung::rung::{DragPayload, Selection},
+        rung::rung::{DragPayload, Selection, SlotRef},
         symbol::symbol,
     },
 };
 
-const PALETTE_ITEMS: [(&str, LadderElementKind); 7] = [
+const CONDITION_ITEMS: [(&str, LadderElementKind); 4] = [
     ("Contato NA", LadderElementKind::NormalOpen),
     ("Contato NF", LadderElementKind::NormalClosed),
     ("Equal", LadderElementKind::Equal),
     ("NotEqual", LadderElementKind::NotEqual),
+];
+
+const COIL_ITEMS: [(&str, LadderElementKind); 3] = [
     ("Bobina", LadderElementKind::Coil),
     ("Set", LadderElementKind::SetBool),
     ("Reset", LadderElementKind::ResetBool),
@@ -24,11 +30,16 @@ const TILE_SPACING: f32 = 6.0;
 const ICON_SCALE: f32 = 0.9;
 
 fn kind_label(kind: LadderElementKind) -> &'static str {
-    PALETTE_ITEMS
-        .iter()
-        .find(|(_, k)| *k == kind)
-        .map(|(label, _)| *label)
-        .unwrap_or("Item")
+    match kind {
+        LadderElementKind::NormalOpen => "Contato NA",
+        LadderElementKind::NormalClosed => "Contato NF",
+        LadderElementKind::Equal => "Equal",
+        LadderElementKind::NotEqual => "NotEqual",
+        LadderElementKind::Coil => "Bobina",
+        LadderElementKind::SetBool => "Set",
+        LadderElementKind::ResetBool => "Reset",
+        LadderElementKind::Function => "Função",
+    }
 }
 
 fn kind_zone(kind: LadderElementKind) -> &'static str {
@@ -36,7 +47,8 @@ fn kind_zone(kind: LadderElementKind) -> &'static str {
         LadderElementKind::NormalOpen
         | LadderElementKind::NormalClosed
         | LadderElementKind::Equal
-        | LadderElementKind::NotEqual => "Condição",
+        | LadderElementKind::NotEqual
+        | LadderElementKind::Function => "Estrutura",
         LadderElementKind::Coil
         | LadderElementKind::SetBool
         | LadderElementKind::ResetBool => "Bobina",
@@ -60,6 +72,9 @@ fn kind_description(kind: LadderElementKind) -> &'static str {
         LadderElementKind::Coil => "Bobina: grava o resultado da linha na variável.",
         LadderElementKind::SetBool => "Bobina de set: coloca a variável em verdadeiro.",
         LadderElementKind::ResetBool => "Bobina de reset: coloca a variável em falso.",
+        LadderElementKind::Function => {
+            "Chamada de função: executa uma função do projeto na linha e une as rungs dela ao programa principal."
+        }
     }
 }
 
@@ -81,6 +96,24 @@ fn operand_text(operand: Option<Operand>, tags: &[Tag]) -> String {
             .unwrap_or_else(|| format!("#{id}")),
         Some(Operand::Literal(value)) => format!("literal {}", value_text(value)),
         None => "vazio".to_owned(),
+    }
+}
+
+fn type_label(data_type: DataType) -> &'static str {
+    match data_type {
+        DataType::Bool => "Bool",
+        DataType::Int => "Int",
+        DataType::Real => "Real",
+        DataType::Time => "Tempo",
+    }
+}
+
+fn default_literal(data_type: Option<DataType>) -> Value {
+    match data_type {
+        Some(DataType::Bool) => Value::Bool(false),
+        Some(DataType::Real) => Value::Real(0.0),
+        Some(DataType::Time) => Value::Time(0),
+        Some(DataType::Int) | None => Value::Int(0),
     }
 }
 
@@ -172,14 +205,14 @@ impl<'a> RightPanelUi<'a> {
                             self.properties_ui(ui, selection);
                             ui.separator();
                             ui.label(format!("Tags: {tags_count}"));
-                            ui.label(format!("Rungs: {rungs_count}"));
+                            ui.label(format!("Degraus: {rungs_count}"));
                             ui.label(format!("Target: {target_chip:?}"));
                         });
                 }
             })
     }
 
-    /// Grade de ícones com rótulo (estilo FluidSIM), sem categorias.
+    /// Paleta em subseções: Condição, Bobinas e Configuração.
     fn palette_grid(&mut self, ui: &mut Ui) {
         let cols = ((ui.available_width() + TILE_SPACING) / (72.0 + TILE_SPACING))
             .floor()
@@ -190,43 +223,90 @@ impl<'a> RightPanelUi<'a> {
 
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - used_w) * 0.5).max(0.0));
-            egui::Grid::new("items_grid")
-                .num_columns(cols)
-                .spacing(vec2(TILE_SPACING, TILE_SPACING))
-                .show(ui, |ui| {
-                    let total_items = PALETTE_ITEMS.len() + 1;
-                    for i in 0..total_items {
-                        if let Some(&(label, kind)) = PALETTE_ITEMS.get(i) {
-                            let _ = tile(
-                                ui,
-                                label,
-                                symbol::symbol_for(kind),
-                                DragPayload::Palette { kind },
-                                "Solte em qualquer posição do rung (condições antes das coils)",
-                                tile_w,
-                            );
-                        } else {
-                            let new_rung = tile(
-                                ui,
-                                "New Rung",
-                                &symbol::NEW_RUNG,
-                                DragPayload::NewRung,
-                                "Arraste até as extremidades do START_RUNG (acima = anterior, abaixo = posterior) ou ao centro quando não houver rungs",
-                                tile_w,
-                            );
-                            if new_rung.clicked() {
-                                if let Ok(id) = self.studio_app.add_new_rung() {
-                                    self.studio_app
-                                        .set_selection(Selection::Rung(id as usize));
-                                }
-                            }
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Condição").weak().small());
+                self.palette_items_grid(ui, "items_grid_condition", &CONDITION_ITEMS, cols, tile_w);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Bobinas").weak().small());
+                self.palette_items_grid(ui, "items_grid_coil", &COIL_ITEMS, cols, tile_w);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Configuração").weak().small());
+                egui::Grid::new("items_grid_config")
+                    .num_columns(cols)
+                    .spacing(vec2(TILE_SPACING, TILE_SPACING))
+                    .show(ui, |ui| {
+                        let new_block = tile(
+                            ui,
+                            "Novo bloco",
+                            &symbol::NEW_BLOCK,
+                            DragPayload::NewFile,
+                            "Criar uma nova função do projeto",
+                            tile_w,
+                        );
+                        if new_block.clicked() {
+                            dialogs::open_new_function_dialog(ui.ctx(), self.studio_app);
                         }
-                        if (i + 1) % cols == 0 || i + 1 == total_items {
+                        if cols <= 1 {
                             ui.end_row();
                         }
-                    }
-                });
+                        let _ = tile(
+                            ui,
+                            "Função",
+                            &symbol::FUNCTION,
+                            DragPayload::Palette {
+                                kind: LadderElementKind::Function,
+                            },
+                            "Solte no degrau para chamar uma função do projeto",
+                            tile_w,
+                        );
+                        if cols <= 2 {
+                            ui.end_row();
+                        }
+                        let new_rung = tile(
+                            ui,
+                            "Novo degrau",
+                            &symbol::NEW_RUNG,
+                            DragPayload::NewRung,
+                            "Arraste até as extremidades (acima = anterior, abaixo = posterior) ou ao centro quando não houver degraus",
+                            tile_w,
+                        );
+                        if new_rung.clicked() {
+                            if let Ok(id) = self.studio_app.add_new_rung() {
+                                self.studio_app.set_selection(Selection::Rung(id as usize));
+                            }
+                        }
+                        ui.end_row();
+                    });
+            });
         });
+    }
+
+    fn palette_items_grid(
+        &mut self,
+        ui: &mut Ui,
+        id_salt: &str,
+        items: &[(&str, LadderElementKind)],
+        cols: usize,
+        tile_w: f32,
+    ) {
+        egui::Grid::new(id_salt)
+            .num_columns(cols)
+            .spacing(vec2(TILE_SPACING, TILE_SPACING))
+            .show(ui, |ui| {
+                for (index, &(label, kind)) in items.iter().enumerate() {
+                    let _ = tile(
+                        ui,
+                        label,
+                        symbol::symbol_for(kind),
+                        DragPayload::Palette { kind },
+                        "Solte em qualquer posição do degrau (condições antes das bobinas)",
+                        tile_w,
+                    );
+                    if (index + 1) % cols == 0 || index + 1 == items.len() {
+                        ui.end_row();
+                    }
+                }
+            });
     }
 
     fn properties_ui(&mut self, ui: &mut Ui, selection: Selection) {
@@ -257,7 +337,7 @@ impl<'a> RightPanelUi<'a> {
                     .num_columns(2)
                     .spacing(vec2(8.0, 3.0))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Rung").weak());
+                        ui.label(egui::RichText::new("Degrau").weak());
                         ui.label(format!("{rung}"));
                         ui.end_row();
                         ui.label(egui::RichText::new("Linha").weak());
@@ -273,54 +353,92 @@ impl<'a> RightPanelUi<'a> {
                     ui.add(
                         egui::TextEdit::multiline(comment)
                             .hint_text("comentário no item")
+                            .font(FontId::monospace(12.5))
                             .desired_rows(1)
                             .desired_width(f32::INFINITY),
                     );
                 }
                 ui.label(
-                    egui::RichText::new("O comentário aparece acima do item no rung.")
+                    egui::RichText::new("O comentário aparece acima do item no degrau.")
                         .weak()
                         .small(),
                 );
 
-                section(ui, "Variáveis");
-                let lhs_selected = operand_text(el.operand, self.studio_app.get_tags());
-                let lhs_current = match el.operand {
-                    Some(Operand::Tag(id)) => Some(id),
-                    _ => None,
-                };
-                if let Some(chosen) = self.tag_selector(
-                    ui,
-                    if is_compare { "IN1" } else { "Valor" },
-                    lhs_selected,
-                    lhs_current,
-                    bool_only,
-                ) {
-                    self.studio_app.set_element_tag(rung, slot, chosen);
-                }
-                if el.operand.is_none() {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        "Sem variável: escolha uma tag existente",
-                    );
-                }
-                if is_compare {
-                    let rhs_selected = operand_text(el.rhs, self.studio_app.get_tags());
-                    let rhs_current = match el.rhs {
+                if el.kind == LadderElementKind::Function {
+                    section(ui, "Função");
+                    let functions: Vec<_> = self
+                        .studio_app
+                        .functions()
+                        .iter()
+                        .filter(|function| function.name != "main")
+                        .cloned()
+                        .collect();
+                    let current = el
+                        .function
+                        .filter(|id| functions.iter().any(|function| function.id == *id));
+                    let selected_name = current
+                        .and_then(|id| functions.iter().find(|function| function.id == id))
+                        .map(|function| function.name.clone());
+                    let mut chosen = current;
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Função").weak());
+                        egui::ComboBox::from_id_salt(format!(
+                            "function_call_select_{rung}_{}_{:?}",
+                            slot.index, slot.zone
+                        ))
+                            .selected_text(selected_name.unwrap_or_else(|| "(nenhuma)".to_owned()))
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut chosen, None, "(nenhuma)");
+                                for function in &functions {
+                                    ui.selectable_value(
+                                        &mut chosen,
+                                        Some(function.id),
+                                        function.name.clone(),
+                                    );
+                                }
+                            });
+                    });
+                    if chosen != current {
+                        self.studio_app.set_element_function(rung, slot, chosen);
+                    }
+                    if el.function.is_none() {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "Sem função: escolha a função que este bloco vai chamar",
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "As rungs da função escolhida serão unidas ao programa principal.",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    }
+                } else {
+                    section(ui, "Variáveis");
+                    if is_compare {
+                        self.compare_operand_ui(ui, "IN1", rung, slot, true);
+                        self.compare_operand_ui(ui, "IN2", rung, slot, false);
+                    } else {
+                    let selected = operand_text(el.operand, self.studio_app.get_tags());
+                    let current = match el.operand {
                         Some(Operand::Tag(id)) => Some(id),
                         _ => None,
                     };
                     if let Some(chosen) =
-                        self.tag_selector(ui, "IN2", rhs_selected, rhs_current, false)
+                        self.tag_selector(ui, "value_tag", "Valor", selected, current, bool_only)
                     {
-                        self.studio_app
-                            .set_element_rhs(rung, slot, chosen.map(Operand::Tag));
+                        self.studio_app.set_element_tag(rung, slot, chosen);
                     }
-                    if el.rhs.is_none() {
+                    if el.operand.is_none() {
                         ui.colored_label(
                             ui.visuals().error_fg_color,
-                            "Sem segundo operando: escolha outra variável",
+                            "Sem variável: escolha uma tag existente",
                         );
+                    }
                     }
                 }
                 ui.add_space(4.0);
@@ -335,9 +453,9 @@ impl<'a> RightPanelUi<'a> {
                     .unwrap_or((0, 0));
 
                 section(ui, "Nome do item");
-                ui.strong(format!("Rung {index}"));
+                ui.strong(format!("Degrau {index}"));
                 ui.label(
-                    egui::RichText::new("Zona: Rung (degrau do ladder)")
+                    egui::RichText::new("Zona: Degrau do ladder")
                         .weak()
                         .small(),
                 );
@@ -370,24 +488,25 @@ impl<'a> RightPanelUi<'a> {
                 let response = ui.add(
                     egui::TextEdit::multiline(&mut comment)
                         .hint_text("comentário na network")
-                        .desired_rows(3)
+                        .font(FontId::monospace(12.5))
+                        .desired_rows(1)
                         .desired_width(f32::INFINITY),
                 );
                 if response.changed() {
                     self.studio_app.set_comment(index, comment);
                 }
                 ui.label(
-                    egui::RichText::new("O comentário aparece acima do rung.")
+                    egui::RichText::new("O comentário aparece acima do degrau.")
                         .weak()
                         .small(),
                 );
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Delete remove a rung inteira.").weak().small());
+                ui.label(egui::RichText::new("Delete remove o degrau inteiro.").weak().small());
             }
             Selection::None => {
                 ui.label("Selecione um item para ver detalhes, comentário e variáveis.");
                 ui.label(
-                    egui::RichText::new("Arraste 'New Rung' para inserir rungs.")
+                    egui::RichText::new("Arraste 'Novo degrau' para inserir degraus.")
                         .weak()
                         .small(),
                 );
@@ -399,32 +518,204 @@ impl<'a> RightPanelUi<'a> {
     fn tag_selector(
         &mut self,
         ui: &mut Ui,
+        id: &str,
         label: &str,
         selected_text: String,
         current: Option<TagId>,
         bool_only: bool,
     ) -> Option<Option<TagId>> {
         let mut chosen = current;
-        egui::ComboBox::from_label(label)
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut chosen, None, "vazio");
-                for tag in self.studio_app.get_tags() {
-                    if bool_only && tag.data_type != DataType::Bool {
-                        continue;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(label).weak());
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, None, "vazio");
+                    for tag in self.studio_app.get_tags() {
+                        if bool_only && tag.data_type != DataType::Bool {
+                            continue;
+                        }
+                        ui.selectable_value(&mut chosen, Some(tag.id), format!("{}", tag.name));
                     }
-                    ui.selectable_value(
-                        &mut chosen,
-                        Some(tag.id),
-                        format!("{}", tag.name),
-                    );
-                }
-            });
+                });
+        });
         if chosen != current {
             Some(chosen)
         } else {
             None
         }
+    }
+
+    /// Edita um operando de comparação, permitindo escolher entre uma tag
+    /// existente ou um valor literal (Bool, Int, Real ou Tempo).
+    fn compare_operand_ui(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        rung: usize,
+        slot: SlotRef,
+        is_lhs: bool,
+    ) {
+        let Some(el) = self.studio_app.get_element(rung, slot).copied() else {
+            return;
+        };
+        let operand = if is_lhs { el.operand } else { el.rhs };
+        let other = if is_lhs { el.rhs } else { el.operand };
+        let tags = self.studio_app.get_tags().to_vec();
+
+        ui.add_space(4.0);
+        let mut literal_mode = matches!(operand, Some(Operand::Literal(_)));
+        ui.horizontal(|ui| {
+            ui.strong(label);
+            egui::ComboBox::from_id_salt(format!("{label}_mode"))
+                .selected_text(if literal_mode { "Literal" } else { "Variável" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut literal_mode, false, "Variável");
+                    ui.selectable_value(&mut literal_mode, true, "Literal");
+                });
+        });
+
+        let current_is_literal = matches!(operand, Some(Operand::Literal(_)));
+        if literal_mode != current_is_literal {
+            let new_operand = if literal_mode {
+                let ty = match operand {
+                    Some(Operand::Tag(id)) => {
+                        tags.iter().find(|t| t.id == id).map(|t| t.data_type)
+                    }
+                    _ => None,
+                }
+                .or_else(|| operand_data_type(other, &tags));
+                Some(Operand::Literal(default_literal(ty)))
+            } else {
+                None
+            };
+            let _ = self.set_compare_operand(rung, slot, is_lhs, new_operand);
+        }
+
+        // Relê o elemento para refletir a troca de modo imediatamente.
+        let Some(el) = self.studio_app.get_element(rung, slot).copied() else {
+            return;
+        };
+        let operand = if is_lhs { el.operand } else { el.rhs };
+
+        match operand {
+            Some(Operand::Literal(value)) => {
+                let current_type = value.data_type();
+                let mut chosen_type = current_type;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Tipo").weak());
+                    egui::ComboBox::from_id_salt(format!("{label}_type"))
+                        .selected_text(type_label(current_type))
+                        .show_ui(ui, |ui| {
+                            for ty in [
+                                DataType::Bool,
+                                DataType::Int,
+                                DataType::Real,
+                                DataType::Time,
+                            ] {
+                                ui.selectable_value(&mut chosen_type, ty, type_label(ty));
+                            }
+                        });
+                });
+                if chosen_type != current_type {
+                    let new_value = default_literal(Some(chosen_type));
+                    if !self.set_compare_operand(
+                        rung,
+                        slot,
+                        is_lhs,
+                        Some(Operand::Literal(new_value)),
+                    ) {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "Tipo incompatível com o outro operando",
+                        );
+                    }
+                } else {
+                    let mut value = value;
+                    let changed = ui
+                        .horizontal(|ui| {
+                            ui.label(egui::RichText::new("Valor").weak());
+                            match &mut value {
+                                Value::Bool(v) => {
+                                    let before = *v;
+                                    egui::ComboBox::from_id_salt(format!(
+                                        "{label}_bool_value"
+                                    ))
+                                    .selected_text(if *v { "true" } else { "false" })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(v, true, "true");
+                                        ui.selectable_value(v, false, "false");
+                                    });
+                                    *v != before
+                                }
+                                Value::Int(v) => ui.add(egui::DragValue::new(v)).changed(),
+                                Value::Real(v) => {
+                                    ui.add(egui::DragValue::new(v).speed(0.1)).changed()
+                                }
+                                Value::Time(v) => {
+                                    ui.add(egui::DragValue::new(v).suffix(" ms")).changed()
+                                }
+                            }
+                        })
+                        .inner;
+                    if changed {
+                        let _ = self.set_compare_operand(
+                            rung,
+                            slot,
+                            is_lhs,
+                            Some(Operand::Literal(value)),
+                        );
+                    }
+                }
+            }
+            _ => {
+                let selected = operand_text(operand, &tags);
+                let current = match operand {
+                    Some(Operand::Tag(id)) => Some(id),
+                    _ => None,
+                };
+                if let Some(chosen) = self.tag_selector(
+                    ui,
+                    &format!("{label}_tag"),
+                    "Tag",
+                    selected,
+                    current,
+                    false,
+                ) {
+                    if !self.set_compare_operand(rung, slot, is_lhs, chosen.map(Operand::Tag)) {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "Tipo incompatível com o outro operando",
+                        );
+                    }
+                }
+                if operand.is_none() {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Sem valor: escolha uma tag ou literal",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Atualiza IN1 ou IN2 de uma comparação validando o par de operandos.
+    fn set_compare_operand(
+        &mut self,
+        rung: usize,
+        slot: SlotRef,
+        is_lhs: bool,
+        new: Option<Operand>,
+    ) -> bool {
+        let Some(el) = self.studio_app.get_element(rung, slot).copied() else {
+            return false;
+        };
+        let (lhs, rhs) = if is_lhs {
+            (new, el.rhs)
+        } else {
+            (el.operand, new)
+        };
+        self.studio_app.set_compare_operands(rung, slot, lhs, rhs)
     }
 }
 

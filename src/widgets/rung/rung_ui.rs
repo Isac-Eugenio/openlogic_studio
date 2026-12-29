@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 use logic_core::model::{LadderElementKind, Operand, Tag};
 
+use crate::core::project::ProjectFunction;
 use crate::widgets::symbol::symbol;
 
 use super::rung::{DragPayload, RungWidget, Selection, SlotRef, Zone};
@@ -19,7 +20,9 @@ const GUTTER: f32 = 18.0;
 const INSERT_SQUARE: f32 = 8.0;
 /// Faixa superior (comentário do rung) e altura de cada linha do comentário do item.
 const RUNG_COMMENT_H: f32 = 26.0;
-const ITEM_COMMENT_LINE_H: f32 = 10.5;
+const ITEM_COMMENT_LINE_H: f32 = 13.5;
+/// Fonte dos comentários: monoespaçada (Hack, a fonte de código do egui), maior que o texto padrão.
+const COMMENT_FONT_SIZE: f32 = 12.5;
 const ITEM_COMMENT_MAX_LINES: usize = 3;
 
 /// Ação produzida pela interação com um rung.
@@ -39,6 +42,7 @@ pub fn ui(
     widget: &RungWidget,
     rung_index: usize,
     tags: &[Tag],
+    functions: &[ProjectFunction],
     comment: &mut String,
     scale: f32,
     selection: Selection,
@@ -77,7 +81,7 @@ pub fn ui(
         if number_response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
-        number_response.on_hover_text("Arraste para mover a rung");
+        number_response.on_hover_text("Arraste para mover o degrau");
 
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
 
@@ -95,12 +99,12 @@ pub fn ui(
                 (
                     rect.min.y + 13.0,
                     rung_index,
-                    "Inserir rung anterior (acima)",
+                    "Inserir degrau anterior (acima)",
                 ),
                 (
                     rect.min.y + height - symbol::LABEL_BAND * 0.5,
                     rung_index + 1,
-                    "Inserir rung posterior (abaixo)",
+                    "Inserir degrau posterior (abaixo)",
                 ),
             ] {
                 let size = INSERT_SQUARE + 4.0;
@@ -137,8 +141,8 @@ pub fn ui(
             comment_rect,
             egui::TextEdit::multiline(comment)
                 .frame(egui::Frame::new())
-                .font(egui::TextStyle::Small)
-                .hint_text("// comentário do rung"),
+                .font(FontId::monospace(COMMENT_FONT_SIZE))
+                .hint_text("sem comentários"),
         );
         if comment_response.hovered() || comment_response.has_focus() {
             ui.painter().hline(
@@ -177,7 +181,7 @@ pub fn ui(
         }
         start_response.dnd_set_drag_payload(DragPayload::Rung { from: rung_index });
         if start_response.hovered() && dragging_rung.is_none() {
-            start_response.on_hover_text("Arraste para mover a rung");
+            start_response.on_hover_text("Arraste para mover o degrau");
         }
         symbol::paint_cell(
             ui,
@@ -201,7 +205,7 @@ pub fn ui(
         let dragged: Option<LadderElementKind> =
             egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).and_then(|payload| match *payload {
                 DragPayload::Palette { kind } | DragPayload::Block { kind, .. } => Some(kind),
-                DragPayload::NewRung | DragPayload::Rung { .. } => None,
+                DragPayload::NewRung | DragPayload::NewFile | DragPayload::Rung { .. } => None,
             });
 
         // Linha preenche TODOS os espaços vazios (gaps, wire central e fio até a margem).
@@ -240,8 +244,12 @@ pub fn ui(
                         el.kind,
                         LadderElementKind::Equal | LadderElementKind::NotEqual
                     );
-                    let missing_var =
-                        el.operand.is_none() || (is_compare && el.rhs.is_none());
+                    let is_function = el.kind == LadderElementKind::Function;
+                    let missing_var = if is_function {
+                        el.function.is_none()
+                    } else {
+                        el.operand.is_none() || (is_compare && el.rhs.is_none())
+                    };
                     let dragging_this = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
                         .as_deref()
                         == Some(&DragPayload::Block {
@@ -310,7 +318,7 @@ pub fn ui(
                     // sobre o comentário do rung.
                     if let Some(item_comment) = widget.element_comment(slot) {
                         if !item_comment.trim().is_empty() {
-                            let font = FontId::proportional(10.5);
+                            let font = FontId::monospace(COMMENT_FONT_SIZE);
                             let lines = wrap_comment(
                                 ui,
                                 item_comment,
@@ -347,6 +355,19 @@ pub fn ui(
                             operand_label(el.rhs, tags),
                             label_font,
                             if el.rhs.is_none() { error } else { strong },
+                        );
+                    } else if is_function {
+                        let label = el
+                            .function
+                            .and_then(|id| functions.iter().find(|f| f.id == id))
+                            .map(|f| f.name.clone())
+                            .unwrap_or_else(|| "sem função".to_owned());
+                        ui.painter().text(
+                            pos2(cx, symbol_y + cell + 4.0),
+                            Align2::CENTER_TOP,
+                            label,
+                            label_font,
+                            if el.function.is_none() { error } else { strong },
                         );
                     } else {
                         let label_y = symbol_y + cell + 4.0;
@@ -462,7 +483,7 @@ pub fn empty_program_ui(ui: &mut Ui) -> Option<usize> {
     ui.painter().text(
         pos2(center.x, sq_rect.max.y + 10.0),
         Align2::CENTER_TOP,
-        "Solte 'New Rung' aqui para criar a primeira rung",
+        "Solte 'Novo degrau' aqui para criar o primeiro degrau",
         FontId::proportional(12.0),
         color,
     );
@@ -649,6 +670,7 @@ mod tests {
                     &rungs[0],
                     0,
                     tags,
+                    &[],
                     comment,
                     2.5,
                     Selection::None,
